@@ -1,0 +1,9 @@
+{
+  "name": "SRC Facilities Vendor Directory",
+  "short_name": "SRC Vendors",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0f2c59",
+  "theme_color": "#0f2c59",
+  "icons": []
+}
