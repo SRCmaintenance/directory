@@ -1405,4 +1405,234 @@
     document.getElementById('fLast').value = contact['Last Name'] || '';
     document.getElementById('fRole').value = contact.Role || '';
     document.getElementById('fEmail').value = contact.Email || '';
-    document.getElementById('fAddress').value =
+    document.getElementById('fAddress').value = contact.Address || '';
+    document.getElementById('fNotes').value = contact.Notes || '';
+    document.getElementById('fAdminPin').value = '';
+
+    const repeater = document.getElementById('phoneRepeater');
+    repeater.innerHTML = '';
+    const existingPhones = parsePhoneEntries(contact.Phone);
+    if (existingPhones.length) {
+      existingPhones.forEach(pe => addPhoneRow(pe.label, pe.number));
+    } else {
+      addPhoneRow('', '');
+    }
+
+    document.getElementById('ocrSection').style.display = 'none';
+    document.getElementById('pinGroup').style.display = 'block';
+    document.getElementById('btnDeleteContact').style.display = 'inline-block';
+    document.getElementById('contactModal').style.display = 'flex';
+  }
+
+  function closeModal(id) {
+    document.getElementById(id).style.display = 'none';
+  }
+
+  function handleCardUpload(event) {
+    const file = event.target.files[0];
+    if (!file) return;
+
+    const preview = document.getElementById('ocrPreview');
+    const status = document.getElementById('ocrStatus');
+    const rawBox = document.getElementById('ocrRawText');
+
+    const reader = new FileReader();
+    reader.onload = async function(e) {
+      const base64Data = e.target.result;
+      preview.src = base64Data;
+      preview.style.display = 'block';
+
+      if (!navigator.onLine) {
+        status.textContent = 'Offline mode: Photo attached locally. Connect online to run Drive OCR.';
+        return;
+      }
+
+      status.innerHTML = '<span class="spinner"></span>Uploading to Google Drive & reading text via free OCR...';
+      try {
+        const res = await callBackend({
+          action: 'scanBusinessCard',
+          email: state.session.email,
+          passcode: state.session.passcode,
+          base64Data: base64Data,
+          mimeType: file.type,
+          fileName: file.name
+        });
+
+        if (!res.ok) {
+          status.textContent = '⚠️ ' + res.error;
+          return;
+        }
+
+        const p = res.parsed;
+        document.getElementById('editCardUrl').value = p.cardImageUrl || '';
+        if (p.businessName && !document.getElementById('fBusiness').value) document.getElementById('fBusiness').value = p.businessName;
+        if (p.firstName && !document.getElementById('fFirst').value) document.getElementById('fFirst').value = p.firstName;
+        if (p.lastName && !document.getElementById('fLast').value) document.getElementById('fLast').value = p.lastName;
+        if (p.role && !document.getElementById('fRole').value) document.getElementById('fRole').value = p.role;
+        if (p.email && !document.getElementById('fEmail').value) document.getElementById('fEmail').value = p.email;
+
+        const detectedPhones = (p.allPhones && p.allPhones.length) ? p.allPhones : (p.phone ? [p.phone] : []);
+        if (detectedPhones.length) {
+          const repeater = document.getElementById('phoneRepeater');
+          const hasExisting = Array.from(repeater.querySelectorAll('.p-num')).some(inp => inp.value.trim());
+          if (!hasExisting) {
+            repeater.innerHTML = '';
+            detectedPhones.forEach((num, idx) => {
+              addPhoneRow(idx === 0 ? 'Work' : (idx === 1 ? 'Cell' : ''), num.trim());
+            });
+          }
+        }
+
+        status.textContent = '✅ Card saved to Drive & fields auto-filled! Verify details below.';
+        if (p.rawText) {
+          rawBox.textContent = 'Extracted Card Text:\n' + p.rawText;
+          rawBox.style.display = 'block';
+        }
+
+        checkForDuplicate();
+      } catch (err) {
+        status.textContent = '⚠️ OCR error: ' + err.message;
+      }
+    };
+    reader.readAsDataURL(file);
+  }
+
+  async function saveContactForm() {
+    const existingId = document.getElementById('editContactId').value;
+    const isEdit = Boolean(existingId);
+    const adminPin = document.getElementById('fAdminPin').value.trim();
+    const saveBtn = document.getElementById('saveContactBtn');
+
+    const contactObj = buildContactFromForm(existingId);
+
+    if (!contactObj['Business Category'] || !contactObj['Business Name']) {
+      alert('Please enter at least the Trade/Category and Business Name.');
+      return;
+    }
+
+    if (isEdit && !adminPin) {
+      alert('Supervisor Admin PIN is required to edit an existing contact.');
+      return;
+    }
+
+    if (navigator.onLine) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Saving...';
+      try {
+        const res = await callBackend({
+          action: isEdit ? 'updateContact' : 'addContact',
+          email: state.session.email,
+          passcode: state.session.passcode,
+          adminPin: adminPin,
+          contact: contactObj
+        });
+        if (!res.ok) {
+          alert(res.error || 'Could not save contact.');
+          saveBtn.disabled = false;
+          saveBtn.textContent = 'Save Contact';
+          return;
+        }
+        if (Array.isArray(res.contacts)) state.contacts = res.contacts;
+        saveLocalState();
+        populateCategoryDropdowns();
+        renderDirectory();
+        closeModal('contactModal');
+        showToast(isEdit ? 'Contact updated in Google Sheet!' : 'New vendor added to Google Sheet!');
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Save Contact';
+        return;
+      } catch (e) {
+        console.warn('Falling back to offline queue:', e);
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Save Contact';
+      }
+    }
+
+    if (isEdit) {
+      const idx = state.contacts.findIndex(c => c.ID === existingId);
+      if (idx >= 0) state.contacts[idx] = contactObj;
+      state.queue.push({ type: 'update', contact: contactObj, adminPin });
+    } else {
+      state.contacts.push(contactObj);
+      state.queue.push({ type: 'add', contact: contactObj });
+    }
+
+    saveLocalState();
+    updateNetworkBadge();
+    populateCategoryDropdowns();
+    renderDirectory();
+    closeModal('contactModal');
+    showToast('Saved locally — will sync to Google Sheet when online.');
+  }
+
+  async function deleteCurrentContact() {
+    const id = document.getElementById('editContactId').value;
+    const adminPin = document.getElementById('fAdminPin').value.trim();
+    if (!id) return;
+
+    if (!adminPin) {
+      alert('Enter your Supervisor Admin PIN to delete this contact.');
+      return;
+    }
+    if (!confirm('Permanently delete this contact from the directory?')) return;
+
+    if (navigator.onLine) {
+      try {
+        const res = await callBackend({
+          action: 'deleteContact',
+          email: state.session.email,
+          passcode: state.session.passcode,
+          adminPin: adminPin,
+          id: id
+        });
+        if (!res.ok) {
+          alert(res.error || 'Delete failed.');
+          return;
+        }
+        if (Array.isArray(res.contacts)) state.contacts = res.contacts;
+        saveLocalState();
+        populateCategoryDropdowns();
+        renderDirectory();
+        closeModal('contactModal');
+        showToast('Contact deleted.');
+        return;
+      } catch (e) {
+        console.warn('Offline delete fallback:', e);
+      }
+    }
+
+    state.contacts = state.contacts.filter(c => c.ID !== id);
+    state.queue.push({ type: 'delete', id, adminPin });
+    saveLocalState();
+    updateNetworkBadge();
+    populateCategoryDropdowns();
+    renderDirectory();
+    closeModal('contactModal');
+    showToast('Deleted locally — will sync when online.');
+  }
+
+  function exportBackupCSV() {
+    const headers = ['ID','Campus','Business Category','Business Name','First Name','Last Name','Role','Phone','Email','Address','Notes','CardImageURL'];
+    const rows = [headers.join(',')];
+    state.contacts.forEach(c => {
+      rows.push(headers.map(h => `"${String(c[h] || '').replace(/"/g, '""')}"`).join(','));
+    });
+    const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `SRC_Vendor_Backup_${new Date().toISOString().slice(0,10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+</script>
+</body>
+</html>
